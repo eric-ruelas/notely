@@ -4,6 +4,7 @@ contextBridge.exposeInMainWorld('api', {
   initNote: (cb) => ipcRenderer.once('init-note', (_e, data) => cb(data)),
   saveNote: (data) => ipcRenderer.send('save-note', data),
   deleteNote: (data) => ipcRenderer.send('delete-note', data),
+  closeNote: () => ipcRenderer.send('close-note'),
   newNote: () => ipcRenderer.send('new-note'),
   zoomNote: () => ipcRenderer.send('zoom-note'),
   minimizeNote: () => ipcRenderer.send('minimize-note'),

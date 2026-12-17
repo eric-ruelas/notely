@@ -1,6 +1,6 @@
 {
   "name": "notely",
-  "version": "1.1.0",
+  "version": "1.1.1",
   "description": "FigJam-style sticky notes for macOS",
   "productName": "Notely",
   "main": "main.js",
@@ -12,6 +12,7 @@
   "build": {
     "appId": "com.ericruelas.notely",
     "productName": "Notely",
+    "afterPack": "./after-pack.js",
     "mac": {
       "icon": "build/icon.png",
       "category": "public.app-category.productivity",

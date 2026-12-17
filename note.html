@@ -64,6 +64,18 @@
   .btn-dot svg { opacity: 0; transition: opacity 0.1s; }
   .actions:hover .btn-dot svg { opacity: 1; }
 
+  .btn-delete {
+    margin-left: auto; width: 22px; height: 22px; border-radius: 6px;
+    background: none; border: none; cursor: pointer;
+    color: rgba(0,0,0,0.45);
+    display: flex; align-items: center; justify-content: center;
+    -webkit-app-region: no-drag;
+    opacity: 0; transition: opacity 0.15s, background 0.1s, color 0.1s;
+  }
+  body:hover .btn-delete { opacity: 1; }
+  .btn-delete:hover { background: rgba(0,0,0,0.08); color: rgba(0,0,0,0.75); }
+  body.collapsed .btn-delete { display: none; }
+
   /* Collapsed state */
   body.collapsed .editor-wrap,
   body.collapsed .toolbar-wrap { display: none; }
@@ -272,6 +284,11 @@
         </svg>
       </button>
     </div>
+    <button class="btn-delete" id="btn-delete" title="Delete note" aria-label="Delete note">
+      <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round">
+        <path d="M3 6h18"/><path d="M8 6V4h8v2"/><path d="M19 6l-1 14H6L5 6"/>
+      </svg>
+    </button>
   </div>
 
   <!-- Editor -->
@@ -400,11 +417,7 @@ window.api.onBlur(() => {
   document.body.classList.add('blurred')
   hideToolbar()
   // Flush any pending save immediately so content isn't lost if the app quits
-  if (saveTimer && noteId) {
-    clearTimeout(saveTimer)
-    saveTimer = null
-    window.api.saveNote({ id: noteId, content: editor.innerHTML, color: noteColor, font: noteFont, size: noteSize })
-  }
+  if (saveTimer) saveNow()
 })
 window.api.onFocus(() => { document.body.classList.remove('blurred'); showToolbar() })
 
@@ -475,6 +488,13 @@ editor.addEventListener('paste', () => {
 // ── Font size ──
 let savedSizeRange = null
 
+function showSize(px) {
+  const item = document.querySelector(`#size-menu [data-size="${px}"]`)
+  if (!item) return
+  sizeLabel.textContent = item.dataset.label
+  document.querySelectorAll('#size-menu .drop-item').forEach(i => i.classList.toggle('active', i === item))
+}
+
 document.getElementById('size-btn').addEventListener('mousedown', e => {
   const sel = window.getSelection()
   savedSizeRange = sel && sel.rangeCount > 0 && !sel.isCollapsed
@@ -486,8 +506,18 @@ document.getElementById('size-menu').querySelectorAll('.drop-item').forEach(item
   item.addEventListener('mousedown', e => {
     e.preventDefault()
     const px = parseInt(item.dataset.size)
-    noteSize = px
-    if (savedSizeRange) {
+    // No selection, or everything selected: change the size of the whole note
+    const wholeNote = !savedSizeRange ||
+      savedSizeRange.toString().trim() === editor.textContent.trim()
+    if (wholeNote) {
+      noteSize = px
+      editor.style.fontSize = px + 'px'
+      if (savedSizeRange) editor.querySelectorAll('*').forEach(el => {
+        el.style.removeProperty('font-size')
+        if (!el.style.cssText.trim()) el.removeAttribute('style')
+      })
+      savedSizeRange = null
+    } else {
       const span = document.createElement('span')
       span.style.fontSize = px + 'px'
       span.appendChild(savedSizeRange.extractContents())
@@ -510,15 +540,51 @@ document.getElementById('size-menu').querySelectorAll('.drop-item').forEach(item
           if (!par.style.cssText.trim()) par.replaceWith(span)
         }
       }
+      // Keep the resized text selected so the size can be adjusted again
+      const sel = window.getSelection()
+      sel.removeAllRanges()
+      const resized = document.createRange()
+      resized.selectNodeContents(span)
+      sel.addRange(resized)
       savedSizeRange = null
     }
-    sizeLabel.textContent = item.dataset.label
-    document.getElementById('size-menu').querySelectorAll('.drop-item').forEach(i => i.classList.toggle('active', i === item))
+    showSize(px)
     closeAll()
     editor.focus()
     schedSave()
   })
 })
+
+// The first line of a note is bare text inside the editor, with no block around it.
+// Wrap any such lines in <div>s so they can be turned into list items.
+function wrapLooseLines(sel) {
+  const { startContainer, startOffset, endContainer, endOffset } = sel.getRangeAt(0)
+  if (!editor.firstChild) editor.appendChild(document.createElement('br'))
+
+  // Points directly on the editor would shift as nodes move, so pin them to a child
+  const pin = (node, offset) => node === editor
+    ? [editor.childNodes[Math.min(offset, editor.childNodes.length - 1)], null]
+    : [node, offset]
+  const start = pin(startContainer, startOffset)
+  const end   = pin(endContainer, endOffset)
+
+  let line = null
+  Array.from(editor.childNodes).forEach(node => {
+    if (/^(DIV|P|UL|OL|H[1-6]|BLOCKQUOTE|PRE|TABLE)$/.test(node.nodeName)) { line = null; return }
+    if (!line) { line = document.createElement('div'); node.before(line) }
+    line.appendChild(node)
+    if (node.nodeName === 'BR') line = null
+  })
+
+  const r = document.createRange()
+  start[1] === null ? r.setStartBefore(start[0]) : r.setStart(...start)
+  end[1]   === null ? r.setEndBefore(end[0])     : r.setEnd(...end)
+  // A block pinned by setStartBefore sits on the editor again; step inside it
+  if (r.startContainer === editor) r.setStart(start[0], 0)
+  if (r.endContainer === editor) r.setEnd(end[0], 0)
+  sel.removeAllRanges()
+  sel.addRange(r)
+}
 
 // ── Bold / Strike / List — mousedown+preventDefault keeps selection active ──
 document.getElementById('btn-bold').addEventListener('mousedown', e => {
@@ -530,8 +596,13 @@ document.getElementById('btn-strike').addEventListener('mousedown', e => {
 document.getElementById('btn-list').addEventListener('mousedown', e => {
   e.preventDefault()
   const sel = window.getSelection()
-  if (!sel || sel.rangeCount === 0) return
+  if (!sel.rangeCount || !editor.contains(sel.anchorNode)) {
+    editor.focus()
+    sel.selectAllChildren(editor)
+    sel.collapseToEnd()
+  }
 
+  wrapLooseLines(sel)
   const range = sel.getRangeAt(0)
 
   // Returns the direct child of editor that contains `node`, or null if outside editor.
@@ -569,10 +640,26 @@ document.getElementById('btn-list').addEventListener('mousedown', e => {
       while (item.firstChild) div.appendChild(item.firstChild)
       frag.appendChild(div)
     })
-    // Insert divs where the selected LIs were, then remove them
-    selectedLis[0].before(frag)
+    // Move any items after the selection into their own list, then put the
+    // plain lines between the two halves
+    const rest = allLis.slice(Math.max(si, ei) + 1)
+    if (rest.length) {
+      const tail = ul.cloneNode(false)
+      tail.append(...rest)
+      ul.after(tail)
+    }
+    const firstLine = frag.firstChild
+    const lastLine = frag.lastChild
+    ul.after(frag)
     selectedLis.forEach(item => item.remove())
     if (ul.children.length === 0) ul.remove()
+
+    const r = document.createRange()
+    r.setStart(firstLine, 0)
+    r.setEnd(lastLine, lastLine.childNodes.length)
+    if (selectedLis.length === 1) r.collapse(false)
+    sel.removeAllRanges()
+    sel.addRange(r)
     applyFont(noteFont)
   } else {
     const startBlock = editorBlock(range.startContainer)
@@ -587,6 +674,7 @@ document.getElementById('btn-list').addEventListener('mousedown', e => {
 
     const ul = document.createElement('ul')
     blocks.forEach(block => {
+      if (block.nodeName === 'UL' || block.nodeName === 'OL') { ul.append(...block.children); return }
       const newLi = document.createElement('li')
       while (block.firstChild) newLi.appendChild(block.firstChild)
       ul.appendChild(newLi)
@@ -681,6 +769,12 @@ function cursorInList() {
 }
 
 function syncActive() {
+  const sel = window.getSelection()
+  if (sel && sel.rangeCount && editor.contains(sel.anchorNode)) {
+    const start = sel.getRangeAt(0).startContainer
+    const el = start.nodeType === 3 ? start.parentElement : start
+    showSize(Math.round(parseFloat(getComputedStyle(el).fontSize)))
+  }
   btnBold.classList.toggle('active',   document.queryCommandState('bold'))
   btnStrike.classList.toggle('active', document.queryCommandState('strikeThrough'))
   btnList.classList.toggle('active',   cursorInList())
@@ -693,16 +787,26 @@ document.addEventListener('selectionchange', syncActive)
 // ── Save ──
 function schedSave() {
   clearTimeout(saveTimer)
-  saveTimer = setTimeout(() => {
-    if (!noteId) return
-    window.api.saveNote({ id: noteId, content: editor.innerHTML, color: noteColor, font: noteFont, size: noteSize })
-  }, 400)
+  saveTimer = setTimeout(saveNow, 400)
 }
+function saveNow() {
+  clearTimeout(saveTimer)
+  saveTimer = null
+  if (!noteId) return
+  window.api.saveNote({ id: noteId, content: editor.innerHTML, color: noteColor, font: noteFont, size: noteSize })
+}
+window.addEventListener('beforeunload', () => { if (saveTimer) saveNow() })
 editor.addEventListener('input', schedSave)
 
 // ── Window controls ──
 document.getElementById('btn-close').addEventListener('click', () => {
-  if (noteId) { clearTimeout(saveTimer); window.api.deleteNote({ id: noteId }) }
+  saveNow()
+  window.api.closeNote()
+})
+document.getElementById('btn-delete').addEventListener('click', () => {
+  if (!noteId) return
+  saveNow() // keep the latest text so the note can be restored
+  window.api.deleteNote({ id: noteId })
 })
 document.getElementById('btn-minimize').addEventListener('click', () => window.api.minimizeNote())
 document.getElementById('btn-zoom').addEventListener('click', () => window.api.zoomNote())
@@ -748,11 +852,7 @@ window.api.initNote(data => {
   if (data.size) {
     noteSize = data.size
     editor.style.fontSize = noteSize + 'px'
-    const match = document.querySelector(`#size-menu [data-size="${data.size}"]`)
-    if (match) {
-      document.getElementById('size-menu').querySelectorAll('.drop-item').forEach(i => i.classList.toggle('active', i === match))
-      sizeLabel.textContent = match.dataset.label
-    }
+    showSize(noteSize)
   }
   if (data.font) {
     noteFont = data.font

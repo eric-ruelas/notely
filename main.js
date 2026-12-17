@@ -7,6 +7,10 @@ const NOTES_FILE_OLD = path.join(app.getPath('userData'), 'sticky-notes.json')
 const GITHUB_RELEASES = 'https://api.github.com/repos/eric-ruelas/notely/releases/latest'
 const noteWindows = new Map()
 const geoTimers = new Map()
+const collapsedNotes = new Map() // id -> { width, height } to restore on expand
+const zoomedNotes = new Set()
+const TRASH_DAYS = 30
+let isQuitting = false
 let tray = null
 let notesCache = null
 let diskWriteTimer = null
@@ -33,6 +37,7 @@ function saveNotes(notes) {
   clearTimeout(diskWriteTimer)
   diskWriteTimer = setTimeout(() => {
     try { fs.writeFileSync(NOTES_FILE, JSON.stringify(notesCache, null, 2)) } catch {}
+    refreshTray()
   }, 300)
 }
 
@@ -41,20 +46,31 @@ function flushNotes() {
   if (notesCache) try { fs.writeFileSync(NOTES_FILE, JSON.stringify(notesCache, null, 2)) } catch {}
 }
 
+// Geometry worth saving: a collapsed note keeps its expanded size, and a zoomed
+// note keeps whatever it had before zooming.
+function savedGeometry(id, win) {
+  if (zoomedNotes.has(id)) return {}
+  const [x, y] = win.getPosition()
+  const [w, h] = win.getSize()
+  const { width, height } = collapsedNotes.get(id) ?? { width: w, height: h }
+  return { x, y, width, height }
+}
+
+function updateNote(id, changes) {
+  const notes = loadNotes()
+  const idx = notes.findIndex(n => n.id === id)
+  if (idx < 0) return
+  notes[idx] = { ...notes[idx], ...changes }
+  saveNotes(notes)
+}
+
 function persistGeometry(id) {
   clearTimeout(geoTimers.get(id))
   geoTimers.set(id, setTimeout(() => {
     geoTimers.delete(id)
     const win = noteWindows.get(id)
     if (!win || win.isDestroyed()) return
-    const [x, y] = win.getPosition()
-    const [width, height] = win.getSize()
-    const notes = loadNotes()
-    const idx = notes.findIndex(n => n.id === id)
-    if (idx >= 0) {
-      notes[idx] = { ...notes[idx], x, y, width, height }
-      saveNotes(notes)
-    }
+    updateNote(id, savedGeometry(id, win))
   }, 300))
 }
 
@@ -68,13 +84,50 @@ function nextNotePosition() {
   return { x: 100 + idx * step, y: 100 + idx * step }
 }
 
+function noteLines(note) {
+  return (note.content || '')
+    .replace(/<(br|div|li|p)\b[^>]*>/gi, '\n')
+    .replace(/<[^>]+>/g, '')
+    .replace(/&nbsp;/g, ' ').replace(/&lt;/g, '<').replace(/&gt;/g, '>').replace(/&amp;/g, '&')
+    .split('\n').map(l => l.trim()).filter(Boolean)
+}
+
+function isEmptyNote(note) {
+  return noteLines(note).length === 0 && !/<img\b/i.test(note.content || '')
+}
+
+function noteTitle(note) {
+  const title = noteLines(note)[0] || 'Empty note'
+  return title.length > 40 ? title.slice(0, 40) + '…' : title
+}
+
+// Open a note, or bring it forward if it's already open. Also restores deleted notes.
+function openNote(id) {
+  const win = noteWindows.get(id)
+  if (win && !win.isDestroyed()) { win.show(); win.focus(); return }
+  updateNote(id, { closed: false, deletedAt: undefined })
+  const note = loadNotes().find(n => n.id === id)
+  if (note) createNote(note)
+  refreshTray()
+}
+
+function refreshTray() {
+  if (tray && !tray.isDestroyed()) tray.setContextMenu(buildMenu())
+}
+
 function buildMenu() {
+  const notes = loadNotes()
+  const active = notes.filter(n => !n.deletedAt)
+  const deleted = notes.filter(n => n.deletedAt).sort((a, b) => b.deletedAt - a.deletedAt)
+  const item = n => ({ label: noteTitle(n), click: () => openNote(n.id) })
   return Menu.buildFromTemplate([
     pendingUpdate
       ? { label: `Update Available — v${pendingUpdate.version}`, click: promptUpdate }
       : { label: 'Check for Updates', click: () => checkForUpdates(false) },
     { type: 'separator' },
     { label: 'New Note', click: spawnNewNote },
+    { label: 'Notes', enabled: active.length > 0, submenu: active.map(item) },
+    { label: 'Recently Deleted', enabled: deleted.length > 0, submenu: deleted.map(item) },
     { type: 'separator' },
     { label: 'Quit', click: () => app.quit() },
   ])
@@ -92,7 +145,7 @@ async function checkForUpdates(silent = true) {
       return
     }
     pendingUpdate = { version: latest, url: data.html_url }
-    if (tray) tray.setContextMenu(buildMenu())
+    refreshTray()
     if (!silent) promptUpdate()
   } catch {}
 }
@@ -123,13 +176,17 @@ function spawnNewNote() {
 
 function createNote(noteData) {
   const id = noteData.id || String(Date.now())
-  const { width: sw, height: sh } = screen.getPrimaryDisplay().workAreaSize
+  const cardW = Math.max(noteData.width ?? 380, 380)
+  // Older versions could save a collapsed note's height; fall back to the default
+  const cardH = noteData.height >= 200 ? noteData.height : 400
 
-  const cardW = noteData.width  ?? 380
-  const cardH = noteData.height ?? 400
+  // Keep the note on whichever display it was left on (nearest one if unplugged)
+  const { workArea: area } = screen.getDisplayMatching({
+    x: Math.round(noteData.x ?? 100), y: Math.round(noteData.y ?? 100), width: cardW, height: cardH,
+  })
 
-  const x = Math.round(Math.max(0, Math.min(noteData.x ?? 100, sw - cardW)))
-  const y = Math.round(Math.max(0, Math.min(noteData.y ?? 100, sh - cardH)))
+  const x = Math.round(Math.max(area.x, Math.min(noteData.x ?? 100, area.x + area.width - cardW)))
+  const y = Math.round(Math.max(area.y, Math.min(noteData.y ?? 100, area.y + area.height - cardH)))
 
   const win = new BrowserWindow({
     x, y,
@@ -161,6 +218,17 @@ function createNote(noteData) {
     noteWindows.delete(id)
     clearTimeout(geoTimers.get(id))
     geoTimers.delete(id)
+    collapsedNotes.delete(id)
+    zoomedNotes.delete(id)
+    if (isQuitting) return
+    // Closing keeps the note (reopen it from the menu bar); blank ones are dropped
+    const note = loadNotes().find(n => n.id === id)
+    if (note && !note.deletedAt) {
+      if (isEmptyNote(note)) saveNotes(loadNotes().filter(n => n.id !== id))
+      else updateNote(id, { closed: true })
+    }
+    flushNotes()
+    refreshTray()
   })
   win.on('blur',       () => { if (!win.isDestroyed()) win.webContents.send('window-blur') })
   win.on('focus',      () => { if (!win.isDestroyed()) win.webContents.send('window-focus') })
@@ -179,8 +247,7 @@ app.whenReady().then(() => {
   } catch (e) { console.error('Tray:', e) }
 
   if (tray) {
-    tray.setContextMenu(buildMenu())
-    tray.on('click', () => tray.setContextMenu(buildMenu()))
+    refreshTray()
   }
 
   Menu.setApplicationMenu(Menu.buildFromTemplate([
@@ -222,28 +289,22 @@ app.whenReady().then(() => {
   // Silently check for updates shortly after launch
   setTimeout(() => checkForUpdates(true), 5000)
 
-  const notes = loadNotes()
-  if (notes.length === 0) {
-    spawnNewNote()
-  } else {
-    notes.forEach(n => createNote(n))
-  }
+  const cutoff = Date.now() - TRASH_DAYS * 24 * 60 * 60 * 1000
+  const kept = loadNotes().filter(n => !n.deletedAt || n.deletedAt > cutoff)
+  if (kept.length !== loadNotes().length) saveNotes(kept)
+
+  const active = kept.filter(n => !n.deletedAt)
+  const open = active.filter(n => !n.closed)
+  if (active.length === 0) spawnNewNote()
+  else if (open.length === 0) openNote(active[active.length - 1].id)
+  else open.forEach(n => createNote(n))
+  refreshTray()
 })
 
 ipcMain.on('save-note', (_e, { id, content, color, font, size }) => {
-  const notes = loadNotes()
-  const idx = notes.findIndex(n => n.id === id)
-  if (idx >= 0) {
-    const win = noteWindows.get(id)
-    let geo = {}
-    if (win && !win.isDestroyed()) {
-      const [x, y] = win.getPosition()
-      const [width, height] = win.getSize()
-      geo = { x, y, width, height }
-    }
-    notes[idx] = { ...notes[idx], ...geo, content, color, font, size }
-    saveNotes(notes)
-  }
+  const win = noteWindows.get(id)
+  const geo = win && !win.isDestroyed() ? savedGeometry(id, win) : {}
+  updateNote(id, { ...geo, content, color, font, size })
 })
 
 ipcMain.on('open-url', (_e, url) => {
@@ -254,17 +315,18 @@ ipcMain.on('open-url', (_e, url) => {
 })
 
 ipcMain.on('delete-note', (_e, { id }) => {
-  let notes = loadNotes()
-  notes = notes.filter(n => n.id !== id)
-  saveNotes(notes)
+  updateNote(id, { deletedAt: Date.now() })
   flushNotes()
   const win = noteWindows.get(id)
   if (win && !win.isDestroyed()) win.close()
 })
 
-ipcMain.on('new-note', spawnNewNote)
+ipcMain.on('close-note', (e) => {
+  const win = BrowserWindow.fromWebContents(e.sender)
+  if (win && !win.isDestroyed()) win.close()
+})
 
-const collapsedNotes = new Map() // id -> { width, height }
+ipcMain.on('new-note', spawnNewNote)
 
 ipcMain.on('minimize-note', (e) => {
   const win = BrowserWindow.fromWebContents(e.sender)
@@ -293,8 +355,6 @@ ipcMain.on('minimize-note', (e) => {
   }
 })
 
-const zoomedNotes = new Set()
-
 ipcMain.on('zoom-note', (e) => {
   const win = BrowserWindow.fromWebContents(e.sender)
   if (!win || win.isDestroyed()) return
@@ -310,5 +370,6 @@ ipcMain.on('zoom-note', (e) => {
   }
 })
 
-app.on('before-quit', flushNotes)
+app.on('before-quit', () => { isQuitting = true; flushNotes() })
+app.on('will-quit', flushNotes) // catches edits saved while windows were closing
 app.on('window-all-closed', () => { /* keep tray alive */ })
